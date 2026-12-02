@@ -237,6 +237,13 @@ defmodule DurableServer.Supervisor do
   @remote_placement_ready_timeout 500
   @shutdown_placement_attempt_wait_timeout :timer.seconds(1)
   @default_placement_timeout :timer.seconds(15)
+
+  # A stored-object read that fails for a reason that may pass (a throttled or
+  # failed store response, a timeout, a dropped connection) is tried this many
+  # times in all, within the caller's deadline, before the caller is told that
+  # storage is unavailable.
+  @stored_read_attempts 3
+  @stored_read_retry_base_ms 100
   @default_start_child_timeout 5_000
   @already_started_registration_poll_ms 100
   @default_discovery_interval_ms 60_000
@@ -465,15 +472,32 @@ defmodule DurableServer.Supervisor do
       iex> DurableServer.Supervisor.get_server_info(MyDurableSup, "nonexistent")
       {:error, :not_found}
 
+  `{:error, :not_found}` means the store says no state exists. When the state
+  could not be read, after retrying a read error that may pass
+  (#{@stored_read_attempts} attempts in all), it returns
+  `{:error, {:storage_unavailable, reason}}`, which says nothing about whether
+  the server exists.
+
+  ## Options
+
+  - `:consistent` - Read from the store's consistent view. With `false`,
+    the read is eventually consistent: cheaper, but it can miss state written
+    moments ago, so a caller that acts on a miss shouldn't use it. Default:
+    `true`.
   """
-  def get_server_info(sup_name, key) when is_atom(sup_name) and is_binary(key) do
+  def get_server_info(sup_name, key, opts \\ []) when is_atom(sup_name) and is_binary(key) do
+    opts = Keyword.validate!(opts, consistent: true)
     %{storage_backend: storage_backend, prefix: prefix} = __get_config__(sup_name)
 
-    case DurableServer.fetch_stored_state(
-           storage_backend,
-           %{key: key, prefix: prefix},
-           consistent: false
-         ) do
+    fetch = fn ->
+      DurableServer.fetch_stored_state(
+        storage_backend,
+        %{key: key, prefix: prefix},
+        consistent: Keyword.fetch!(opts, :consistent)
+      )
+    end
+
+    case retry_read(fetch, nil) do
       {:ok, %DurableServer.StoredState{meta: meta, state: user_state, vsn: vsn}} ->
         # Check if server is currently running
         {pid, running} =
@@ -500,8 +524,11 @@ defmodule DurableServer.Supervisor do
 
         {:ok, info}
 
-      {:error, _reason} ->
+      {:error, :not_found} ->
         {:error, :not_found}
+
+      {:error, reason} ->
+        {:error, {:storage_unavailable, reason}}
     end
   end
 
@@ -534,7 +561,9 @@ defmodule DurableServer.Supervisor do
     |> Stream.reject(fn %{key: key} -> String.contains?(key, "/__nodes/") end)
     |> Stream.map(fn %{key: storage_key} ->
       key = String.trim_leading(storage_key, prefix)
-      get_server_info(sup_name, key)
+      # The listing is eventually consistent already; a consistent read per
+      # entry would only add load.
+      get_server_info(sup_name, key, consistent: false)
     end)
     |> Stream.filter(fn
       {:ok, _info} -> true
@@ -765,7 +794,8 @@ defmodule DurableServer.Supervisor do
   automatic restarts, and sticky placement retain their existing behavior.
 
   The child spec is `{Module, key: key, initial_state: initial_state}`.
-  `:initial_state` is required and must be a map. Before the first `init/1` or
+  `:initial_state` is required: a map for GenServers, or `{state_name, data}` for
+  modules using `behaviour: :gen_statem`. Before the first `init/1` or
   `init/2` call, DurableServer passes it through the module's `dump_state/1`,
   the configured backend's encode/decode path, and then `load_state/2`. This
   means the dumped initial state must be encodable by the configured backend,
@@ -779,6 +809,11 @@ defmodule DurableServer.Supervisor do
   - `:max_placement_retries` - Maximum number of remote nodes to try per placement
     round, in addition to local. Set to `0` for local-only placement. Default: `3`.
     Ignored when `local_only: true`.
+  - `:existing` - When `true`, start the child only from its stored state.
+    Returns `{:error, :not_found}` when the store says no state exists, and
+    `{:error, {:storage_unavailable, reason}}` when the stored state could not
+    be read, after retrying a read error that may pass (#{@stored_read_attempts}
+    attempts in all, within `:timeout`). Default: `false`.
   - `:placement_timeout` - Maximum time in milliseconds to keep retrying placement.
     If all placement attempts fail, the caller retries with fresh eligible nodes every
     #{@placement_retry_interval}ms until the deadline. Useful during rolling deploys when
@@ -786,6 +821,9 @@ defmodule DurableServer.Supervisor do
   - `:timeout` - Maximum total time in milliseconds to wait for the child bootstrap to
     complete, including internal retries. Returns `{:error, :timeout}` on expiration.
     Set to `:infinity` to disable. Default: `#{@default_start_child_timeout}`ms.
+
+  Returns `{:error, :supervisor_unavailable}` without attempting a start when the
+  local supervisor is not running or is restarting.
 
   ## Examples
 
@@ -821,7 +859,7 @@ defmodule DurableServer.Supervisor do
   def start_child(supervisor, child_spec, opts \\ [])
 
   def start_child(supervisor, {module, init_arg}, opts) do
-    init_arg = validate_child_init_arg!(init_arg, "start_child")
+    init_arg = validate_child_init_arg!(module, init_arg, "start_child")
 
     __start_child__(supervisor, {module, init_arg, nil}, opts)
   end
@@ -836,7 +874,7 @@ defmodule DurableServer.Supervisor do
 
   def __start_child__(supervisor, {module, init_arg, boot_info}, opts)
       when is_map(boot_info) or is_nil(boot_info) do
-    init_arg = validate_child_init_arg!(init_arg, "__start_child__")
+    init_arg = validate_child_init_arg!(module, init_arg, "__start_child__")
 
     do_start_child_with_init_arg(supervisor, {module, init_arg, boot_info}, opts)
   end
@@ -846,7 +884,7 @@ defmodule DurableServer.Supervisor do
           "__start_child__ expects {Module, init_arg, boot_info}, got: #{inspect(child_spec)}"
   end
 
-  defp validate_child_init_arg!(args, function_name) when is_list(args) do
+  defp validate_child_init_arg!(module, args, function_name) when is_list(args) do
     args = Keyword.validate!(args, [:key, :initial_state])
 
     key =
@@ -865,12 +903,28 @@ defmodule DurableServer.Supervisor do
 
     initial_state =
       case Keyword.fetch(args, :initial_state) do
-        {:ok, initial_state} when is_map(initial_state) ->
-          initial_state
+        {:ok, initial_state} ->
+          # Callers may route to workers with callback modules unavailable here.
+          # The destination validates the state when it receives the start request.
+          if Code.ensure_loaded?(module) do
+            case {DurableServer.__callback_behaviour__(module), initial_state} do
+              {GenServer, %{} = initial_state} ->
+                initial_state
 
-        {:ok, other} ->
-          raise ArgumentError,
-                "#{function_name} :initial_state must be a map, got: #{inspect(other)}"
+              {:gen_statem, {_name, _data} = initial_state} ->
+                initial_state
+
+              {GenServer, other} ->
+                raise ArgumentError,
+                      "#{function_name} :initial_state must be a map, got: #{inspect(other)}"
+
+              {:gen_statem, other} ->
+                raise ArgumentError,
+                      "#{function_name} :initial_state must be {state_name, data}, got: #{inspect(other)}"
+            end
+          else
+            initial_state
+          end
 
         :error ->
           raise ArgumentError, "#{function_name} requires :initial_state"
@@ -881,7 +935,7 @@ defmodule DurableServer.Supervisor do
     |> Keyword.put(:initial_state, initial_state)
   end
 
-  defp validate_child_init_arg!(init_arg, function_name) do
+  defp validate_child_init_arg!(_module, init_arg, function_name) do
     raise ArgumentError,
           "#{function_name} expects {Module, key: \"...\", initial_state: %{...}}, got: #{inspect(init_arg)}"
   end
@@ -935,8 +989,15 @@ defmodule DurableServer.Supervisor do
         end
       end
 
-      with {:ok, boot_info} <-
-             check_existing(supervisor, init_arg, boot_info, Keyword.get(opts, :existing, false)) do
+      with {:ok, config} <- fetch_config(supervisor),
+           {:ok, boot_info} <-
+             check_existing(
+               config,
+               init_arg,
+               boot_info,
+               Keyword.get(opts, :existing, false),
+               caller_deadline_ms
+             ) do
         child_spec = {module, init_arg, boot_info}
 
         # New starts rank local alongside the other nodes. Keep targeted/preloaded
@@ -997,20 +1058,75 @@ defmodule DurableServer.Supervisor do
     end
   end
 
-  defp check_existing(_supervisor, _init_arg, boot_info, false), do: {:ok, boot_info}
+  defp check_existing(_config, _init_arg, boot_info, false, _deadline_ms), do: {:ok, boot_info}
 
-  defp check_existing(supervisor, init_arg, _boot_info, true) do
+  defp check_existing(config, init_arg, _boot_info, true, deadline_ms) do
     key = Keyword.fetch!(init_arg, :key)
-
-    config = __get_config__(supervisor)
     storage_key = config.prefix <> key
 
-    case StorageBackend.get_object(config.storage_backend, storage_key, consistent: true) do
+    case read_stored_object(config, storage_key, true, deadline_ms) do
       {:ok, %{body: body, etag: etag}} ->
         {:ok, preloaded_boot_info(body, etag)}
 
-      {:error, _} ->
+      :not_found ->
         {:error, :not_found}
+
+      {:error, reason} ->
+        {:error, {:storage_unavailable, reason}}
+    end
+  end
+
+  # Reads a child's stored object. Only the store saying the object doesn't
+  # exist is `:not_found`. Any other failure is retried while it may pass and
+  # the caller's deadline allows, then returned as it is: it says nothing about
+  # whether the object exists.
+  defp read_stored_object(config, storage_key, consistent, deadline_ms) do
+    read = fn ->
+      StorageBackend.get_object(config.storage_backend, storage_key, consistent: consistent)
+    end
+
+    case retry_read(read, deadline_ms) do
+      {:ok, %{body: _body, etag: _etag}} = ok -> ok
+      {:error, :not_found} -> :not_found
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  # Runs `read` again while it fails for a reason that may pass and the
+  # deadline (`nil` for none) leaves room for the backoff.
+  defp retry_read(read, deadline_ms, attempt \\ 1) do
+    case read.() do
+      {:error, reason} = error when reason != :not_found ->
+        delay_ms =
+          @stored_read_retry_base_ms * attempt + :rand.uniform(@stored_read_retry_base_ms)
+
+        if attempt < @stored_read_attempts and retryable_read_error?(reason) and
+             retry_fits_deadline?(deadline_ms, delay_ms) do
+          Process.sleep(delay_ms)
+          retry_read(read, deadline_ms, attempt + 1)
+        else
+          error
+        end
+
+      result ->
+        result
+    end
+  end
+
+  # The object store answers any failed response but a 404 with :bad_gateway.
+  defp retryable_read_error?(reason)
+       when reason in [:bad_gateway, :timeout, :closed, :econnrefused, :econnreset],
+       do: true
+
+  defp retryable_read_error?(%Req.TransportError{}), do: true
+  defp retryable_read_error?(%Mint.TransportError{}), do: true
+  defp retryable_read_error?(%Mint.HTTPError{}), do: true
+  defp retryable_read_error?(_reason), do: false
+
+  defp retry_fits_deadline?(deadline_ms, delay_ms) do
+    case remaining_timeout_ms(deadline_ms) do
+      :infinity -> true
+      remaining_ms -> remaining_ms > delay_ms
     end
   end
 
@@ -2106,7 +2222,8 @@ defmodule DurableServer.Supervisor do
   ensure a process exists but don't know if it's already running.
 
   The child spec is `{Module, key: key, initial_state: initial_state}`.
-  `:initial_state` is required and must be a map. If a new process is started
+  `:initial_state` is required: a map for GenServers, or `{state_name, data}` for
+  modules using `behaviour: :gen_statem`. If a new process is started
   and no persisted state exists yet, DurableServer passes `:initial_state`
   through the module's `dump_state/1`, the configured backend's encode/decode
   path, and then `load_state/2` before `init/1` or `init/2`. This means the
@@ -2122,6 +2239,11 @@ defmodule DurableServer.Supervisor do
   - `:max_placement_retries` - Maximum number of remote nodes to try per placement
     round, in addition to local. Set to `0` for local-only placement. Default: `3`.
     Ignored when `local_only: true`.
+  - `:existing` - When `true`, start the child only from its stored state.
+    Returns `{:error, :not_found}` when the store says no state exists, and
+    `{:error, {:storage_unavailable, reason}}` when the stored state could not
+    be read, after retrying a read error that may pass (#{@stored_read_attempts}
+    attempts in all, within `:timeout`). Default: `false`.
   - `:placement_timeout` - Maximum time in milliseconds to keep retrying placement.
     When set, if all placement attempts fail, retries with fresh eligible nodes every
     #{@placement_retry_interval}ms until the deadline. Default: `nil` (no retry).
@@ -2135,6 +2257,9 @@ defmodule DurableServer.Supervisor do
   - `{:ok, {pid, meta}}` - Process is running (either found or newly started)
   - `{:error, {:unreachable, pid}}` - Storage has a live lock for `pid`, but no
     Group metadata became reachable before the registration-race wait expired
+  - `{:error, :supervisor_unavailable}` - The local supervisor is not running,
+    is restarting, or has begun its final shutdown teardown, so no acquisition
+    was attempted. Retryable once the supervisor is running again.
   - `{:error, reason}` - Failed to start the process
 
   ## Examples
@@ -2161,7 +2286,7 @@ defmodule DurableServer.Supervisor do
   def ensure_started_child(supervisor, child_spec, opts \\ [])
 
   def ensure_started_child(supervisor, {module, init_arg}, opts) do
-    init_arg = validate_child_init_arg!(init_arg, "ensure_started_child")
+    init_arg = validate_child_init_arg!(module, init_arg, "ensure_started_child")
 
     __ensure_started_child__(supervisor, {module, init_arg, nil}, opts)
   end
@@ -2176,7 +2301,7 @@ defmodule DurableServer.Supervisor do
 
   def __ensure_started_child__(supervisor, {module, init_arg, boot_info}, opts)
       when is_map(boot_info) or is_nil(boot_info) do
-    init_arg = validate_child_init_arg!(init_arg, "__ensure_started_child__")
+    init_arg = validate_child_init_arg!(module, init_arg, "__ensure_started_child__")
     child_spec = {module, init_arg, boot_info}
 
     opts =
@@ -2259,152 +2384,183 @@ defmodule DurableServer.Supervisor do
         {:ok, {pid, meta}}
 
       nil ->
-        {_, init_arg, _boot_info} = child_spec
-        local_only = Keyword.get(opts, :local_only, false)
-        # ensure_started_child should be single-attempt by default so hot paths
-        # can control retry policy at the caller boundary.
-        placement_timeout = Keyword.get(opts, :placement_timeout, nil)
+        # The singleflight claim does not keep the supervisor alive: its config
+        # table can disappear while this acquisition runs.
+        case fetch_config(supervisor) do
+          {:ok, config} ->
+            ensure_started_missing_child(
+              supervisor,
+              module,
+              key,
+              child_spec,
+              opts,
+              deadline_ms,
+              config
+            )
 
-        placement_deadline_ms =
-          earlier_deadline(deadline_ms, deadline_after_optional_timeout(placement_timeout))
+          {:error, :supervisor_unavailable} = error ->
+            error
+        end
+    end
+  end
 
-        # Try to fetch stored object to check sticky placement before attempting local start
-        config = __get_config__(supervisor)
-        storage_key = config.prefix <> key
+  defp ensure_started_missing_child(
+         supervisor,
+         module,
+         key,
+         child_spec,
+         opts,
+         deadline_ms,
+         config
+       ) do
+    {_, init_arg, _boot_info} = child_spec
+    local_only = Keyword.get(opts, :local_only, false)
+    # ensure_started_child should be single-attempt by default so hot paths
+    # can control retry policy at the caller boundary.
+    placement_timeout = Keyword.get(opts, :placement_timeout, nil)
 
-        existing = Keyword.get(opts, :existing, false)
+    placement_deadline_ms =
+      earlier_deadline(deadline_ms, deadline_after_optional_timeout(placement_timeout))
 
-        {stored_object, sticky_placement} =
-          case StorageBackend.get_object(
-                 config.storage_backend,
-                 storage_key,
-                 consistent: existing
-               ) do
-            {:ok, %{body: body, etag: etag}} ->
-              # Get augmented sticky placement (handles module config updates like :any)
-              augmented_placement =
-                __get_augmented_sticky_placement__(supervisor, module, key, body)
+    # Try to fetch stored object to check sticky placement before attempting local start
+    storage_key = config.prefix <> key
+    existing = Keyword.get(opts, :existing, false)
 
-              {{:ok, %{body: body, etag: etag}}, augmented_placement}
+    read = read_stored_object(config, storage_key, existing, deadline_ms)
 
-            {:error, _} ->
-              {nil, nil}
-          end
+    {stored_object, sticky_placement} =
+      case read do
+        {:ok, %{body: body, etag: etag}} ->
+          # Get augmented sticky placement (handles module config updates like :any)
+          augmented_placement =
+            __get_augmented_sticky_placement__(supervisor, module, key, body)
 
-        if existing and stored_object == nil do
-          {:error, :not_found}
-        else
-          # Check if we should respect sticky placement and skip local start
-          # Also track matching_level for time-gated fallback when remote placement fails
-          # Also track if local node matches sticky level 0 with a SPECIFIC env var (for disk check bypass)
-          # When local_only: true, never skip local — ignore sticky placement preferences
-          {should_skip_local, is_sticky_local, matching_level} =
-            if local_only do
-              {_should_skip_local = false, _is_sticky_local = false, _matching_level = nil}
-            else
-              case sticky_placement do
-                nil ->
-                  # No sticky placement, proceed with normal placement.
-                  {_should_skip_local = false, _is_sticky_local = false, _matching_level = nil}
+          {{:ok, %{body: body, etag: etag}}, augmented_placement}
 
-                [%{env_var: :any, value: :any} | _] ->
-                  # First level is :any, so local node is acceptable but we don't know
-                  # if data is specifically here (could have been on any node)
-                  {_should_skip_local = false, _is_sticky_local = false, _matching_level = 0}
+        # Without existing: true, a child whose state couldn't be read starts
+        # as before: its init reads and claims the stored state itself.
+        _missing_or_unreadable ->
+          {nil, nil}
+      end
 
-                placement ->
-                  # Have specific sticky placement (first element is not :any)
-                  # Check if local node matches
-                  env_var_names =
-                    DurableServer.Supervisor.collect_sticky_placement_env_vars(supervisor)
+    case {existing, read} do
+      {true, :not_found} ->
+        {:error, :not_found}
 
-                  my_env_vars =
-                    env_var_names
-                    |> Enum.map(fn var_name -> {var_name, System.get_env(var_name)} end)
-                    |> Enum.into(%{})
+      {true, {:error, reason}} ->
+        {:error, {:storage_unavailable, reason}}
 
-                  # Check if we match any level (0 = exact, 1 = less specific, etc.)
-                  my_matching_level =
-                    Enum.find_index(placement, fn preference ->
-                      case preference do
-                        %{env_var: :any, value: :any} ->
-                          true
-
-                        %{env_var: env_var, value: expected_value} ->
-                          Map.get(my_env_vars, env_var) == expected_value
-
-                        _ ->
-                          false
-                      end
-                    end)
-
-                  # Skip local start only if we don't match level 0 (exact match)
-                  # This ensures servers stay on their sticky placement node for specific matches
-                  if my_matching_level == 0 do
-                    # Level 0 match with specific env var - use local, bypass disk check
-                    # (we know it's specific because :any at level 0 is handled above)
-                    {_should_skip_local = false, _is_sticky_local = true, my_matching_level}
-                  else
-                    # Level > 0 match or nil (no match) - skip local to try remote first
-                    {_should_skip_local = true, _is_sticky_local = false, my_matching_level}
-                  end
-              end
-            end
-
-          child_spec_with_boot_info =
-            case stored_object do
-              {:ok, %{body: body, etag: etag}} ->
-                {module, init_arg,
-                 preloaded_boot_info(body, etag, is_sticky_local: is_sticky_local)}
-
+      _start ->
+        # Check if we should respect sticky placement and skip local start
+        # Also track matching_level for time-gated fallback when remote placement fails
+        # Also track if local node matches sticky level 0 with a SPECIFIC env var (for disk check bypass)
+        # When local_only: true, never skip local — ignore sticky placement preferences
+        {should_skip_local, is_sticky_local, matching_level} =
+          if local_only do
+            {_should_skip_local = false, _is_sticky_local = false, _matching_level = nil}
+          else
+            case sticky_placement do
               nil ->
-                child_spec
+                # No sticky placement, proceed with normal placement.
+                {_should_skip_local = false, _is_sticky_local = false, _matching_level = nil}
+
+              [%{env_var: :any, value: :any} | _] ->
+                # First level is :any, so local node is acceptable but we don't know
+                # if data is specifically here (could have been on any node)
+                {_should_skip_local = false, _is_sticky_local = false, _matching_level = 0}
+
+              placement ->
+                # Have specific sticky placement (first element is not :any)
+                # Check if local node matches
+                env_var_names =
+                  DurableServer.Supervisor.collect_sticky_placement_env_vars(supervisor)
+
+                my_env_vars =
+                  env_var_names
+                  |> Enum.map(fn var_name -> {var_name, System.get_env(var_name)} end)
+                  |> Enum.into(%{})
+
+                # Check if we match any level (0 = exact, 1 = less specific, etc.)
+                my_matching_level =
+                  Enum.find_index(placement, fn preference ->
+                    case preference do
+                      %{env_var: :any, value: :any} ->
+                        true
+
+                      %{env_var: env_var, value: expected_value} ->
+                        Map.get(my_env_vars, env_var) == expected_value
+
+                      _ ->
+                        false
+                    end
+                  end)
+
+                # Skip local start only if we don't match level 0 (exact match)
+                # This ensures servers stay on their sticky placement node for specific matches
+                if my_matching_level == 0 do
+                  # Level 0 match with specific env var - use local, bypass disk check
+                  # (we know it's specific because :any at level 0 is handled above)
+                  {_should_skip_local = false, _is_sticky_local = true, my_matching_level}
+                else
+                  # Level > 0 match or nil (no match) - skip local to try remote first
+                  {_should_skip_local = true, _is_sticky_local = false, my_matching_level}
+                end
             end
-
-          # If we should skip local due to sticky placement, go straight to remote placement
-          cond do
-            should_skip_local ->
-              Logger.info(
-                "Skipping local start for #{key} due to sticky placement mismatch (level=#{inspect(matching_level)}), trying remote placement"
-              )
-
-              await_sticky_placement(
-                supervisor,
-                module,
-                key,
-                stored_object,
-                child_spec_with_boot_info,
-                matching_level,
-                placement_deadline_ms,
-                deadline_ms
-              )
-
-            true ->
-              # Rank new children; persisted children retain their local/sticky path.
-              start_opts =
-                opts
-                |> Keyword.delete(:existing)
-                |> Keyword.put_new(:placement_timeout, nil)
-                |> Keyword.put(:timeout, timeout_option(deadline_ms))
-
-              case __start_child__(
-                     supervisor,
-                     child_spec_with_boot_info,
-                     start_opts
-                   ) do
-                {:ok, {pid, meta}} ->
-                  {:ok, {pid, meta}}
-
-                {:error, {:already_started, other}} ->
-                  normalize_already_started_result(supervisor, key, other, deadline_ms)
-
-                :ignore ->
-                  :ignore
-
-                {:error, reason} ->
-                  {:error, reason}
-              end
           end
+
+        child_spec_with_boot_info =
+          case stored_object do
+            {:ok, %{body: body, etag: etag}} ->
+              {module, init_arg,
+               preloaded_boot_info(body, etag, is_sticky_local: is_sticky_local)}
+
+            nil ->
+              child_spec
+          end
+
+        # If we should skip local due to sticky placement, go straight to remote placement
+        cond do
+          should_skip_local ->
+            Logger.info(
+              "Skipping local start for #{key} due to sticky placement mismatch (level=#{inspect(matching_level)}), trying remote placement"
+            )
+
+            await_sticky_placement(
+              supervisor,
+              module,
+              key,
+              stored_object,
+              child_spec_with_boot_info,
+              matching_level,
+              placement_deadline_ms,
+              deadline_ms
+            )
+
+          true ->
+            # Rank new children; persisted children retain their local/sticky path.
+            start_opts =
+              opts
+              |> Keyword.delete(:existing)
+              |> Keyword.put_new(:placement_timeout, nil)
+              |> Keyword.put(:timeout, timeout_option(deadline_ms))
+
+            case __start_child__(
+                   supervisor,
+                   child_spec_with_boot_info,
+                   start_opts
+                 ) do
+              {:ok, {pid, meta}} ->
+                {:ok, {pid, meta}}
+
+              {:error, {:already_started, other}} ->
+                normalize_already_started_result(supervisor, key, other, deadline_ms)
+
+              :ignore ->
+                :ignore
+
+              {:error, reason} ->
+                {:error, reason}
+            end
         end
     end
   end
@@ -2507,8 +2663,11 @@ defmodule DurableServer.Supervisor do
         )
 
       {:error, :registry_unavailable} ->
-        # Supervisor is shutting down or the registry is already gone.
-        {:result, fun.()}
+        # The singleflight registries stop before the rest of the tree during
+        # shutdown and are absent while the supervisor is down or restarting.
+        # Running the acquisition here would bypass deduplication and then fail
+        # on the supervisor's missing config table.
+        {:result, {:error, :supervisor_unavailable}}
     end
   end
 
@@ -2533,11 +2692,9 @@ defmodule DurableServer.Supervisor do
     if owner_pid == self() do
       :retry
     else
-      %{max_singleflight_waiters_per_key_module: max_waiters} = __get_config__(supervisor)
-
-      case SingleflightGuard.acquire(supervisor, singleflight_key, wait_timeout_ms, max_waiters) do
-        {:error, :singleflight_overloaded} ->
-          {:result, {:error, :singleflight_overloaded}}
+      case acquire_singleflight_waiter_guard(supervisor, singleflight_key, wait_timeout_ms) do
+        {:error, reason} when reason in [:supervisor_unavailable, :singleflight_overloaded] ->
+          {:result, {:error, reason}}
 
         {:ok, guard_ref} ->
           waiter_ref = make_ref()
@@ -2612,6 +2769,13 @@ defmodule DurableServer.Supervisor do
     end
   rescue
     ArgumentError -> :retry
+  end
+
+  defp acquire_singleflight_waiter_guard(supervisor, singleflight_key, wait_timeout_ms) do
+    with {:ok, %{max_singleflight_waiters_per_key_module: max_waiters}} <-
+           fetch_config(supervisor) do
+      SingleflightGuard.acquire(supervisor, singleflight_key, wait_timeout_ms, max_waiters)
+    end
   end
 
   @doc false
@@ -2826,6 +2990,8 @@ defmodule DurableServer.Supervisor do
   """
   def terminate_child(supervisor_name, pid) when is_atom(supervisor_name) and is_pid(pid) do
     Logger.debug(fn -> "terminating #{inspect(pid)} for #{inspect(supervisor_name)}" end)
+
+    # A PID does not identify its behaviour; GenServer and :gen_statem share the call protocol.
     GenServer.call(pid, {@durable, {:stop_with_status, :stopped_graceful, :normal}})
   end
 
@@ -2965,7 +3131,7 @@ defmodule DurableServer.Supervisor do
       )
   """
   def rehome_child(supervisor, {module, init_arg}, opts \\ []) do
-    init_arg = validate_child_init_arg!(init_arg, "rehome_child")
+    init_arg = validate_child_init_arg!(module, init_arg, "rehome_child")
 
     opts = Keyword.validate!(opts, [:target_node, :force, :shutdown_timeout])
     shutdown_timeout = Keyword.get(opts, :shutdown_timeout, 15_000)
@@ -3844,6 +4010,18 @@ defmodule DurableServer.Supervisor do
       [] ->
         raise "DurableServer.Supervisor ets table not found for #{inspect(supervisor_name)}. Make sure the supervisor is started."
     end
+  end
+
+  # The supervisor process owns the table, so it is absent while the supervisor
+  # starts, after it exits, and until it restarts. `:ets.lookup/2` raises
+  # ArgumentError only for a missing table.
+  defp fetch_config(supervisor_name) do
+    case :ets.lookup(ets_table_name(supervisor_name), :config) do
+      [{:config, config}] -> {:ok, config}
+      [] -> {:error, :supervisor_unavailable}
+    end
+  rescue
+    ArgumentError -> {:error, :supervisor_unavailable}
   end
 
   @doc false
