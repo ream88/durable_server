@@ -687,16 +687,18 @@ defmodule DurableServer.StickyPlacementTest do
     } do
       System.put_env("FLY_REGION", "ord")
 
-      start_supervised!({DurableServer.Supervisor,
-       name: supervisor_name,
-       prefix: prefix,
-       object_store: test_object_store_opts(),
-       sticky_placement: %{
-         # Note: NO :any here - only FLY_REGION
-         StickyPlacementTestServer => [
-           FLY_REGION: 20_000
-         ]
-       }})
+      # Note: NO :any here - only FLY_REGION
+      start_supervised!(
+        {DurableServer.Supervisor,
+         name: supervisor_name,
+         prefix: prefix,
+         object_store: test_object_store_opts(),
+         sticky_placement: %{
+           StickyPlacementTestServer => [
+             FLY_REGION: 20_000
+           ]
+         }}
+      )
 
       {:ok, {_pid, _meta}} =
         DurableServer.Supervisor.start_child(
@@ -727,16 +729,18 @@ defmodule DurableServer.StickyPlacementTest do
       # Server was started in region "ord"
       System.put_env("FLY_REGION", "ord")
 
-      start_supervised!({DurableServer.Supervisor,
-       name: supervisor_name,
-       prefix: prefix,
-       object_store: test_object_store_opts(),
-       sticky_placement: %{
-         # NO :any - only matching region can claim
-         StickyPlacementTestServer => [
-           FLY_REGION: 20_000
-         ]
-       }})
+      # NO :any - only matching region can claim
+      start_supervised!(
+        {DurableServer.Supervisor,
+         name: supervisor_name,
+         prefix: prefix,
+         object_store: test_object_store_opts(),
+         sticky_placement: %{
+           StickyPlacementTestServer => [
+             FLY_REGION: 20_000
+           ]
+         }}
+      )
 
       {:ok, {_pid, _meta}} =
         DurableServer.Supervisor.start_child(
